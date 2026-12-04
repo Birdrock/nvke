@@ -385,6 +385,32 @@ func TestControlPlaneDeleteIsIdempotent(t *testing.T) {
 	mockTx.AssertNotCalled(t, "UpdateNode", mock.Anything, mock.Anything)
 }
 
+// TestControlPlaneDeleteRetryOfAcceptedDeleteOnLastNode covers a repeated DELETE
+// through the live delete guard for a node whose delete was already accepted and
+// which is the cluster's only joined control-plane node. The accepted node no
+// longer counts as a survivor, so the last-node guard would refuse it; the retry
+// has to be recognized as already accepted first, as it is when the guard is
+// skipped.
+func TestControlPlaneDeleteRetryOfAcceptedDeleteOnLastNode(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	target := joinedCPNode(cpNodeIDs(1)[0])
+	target.Conditions.DeleteRequested = db.NewCondition(true, "Delete accepted")
+	cluster := db.Cluster{ID: target.ClusterID, ControlPlaneVIP: "10.0.0.100"}
+
+	mockTx := &testutil.MockTx{}
+	mockTx.On("GetNode", mock.Anything, target.ID).Return(target, nil).Maybe()
+	mockTx.On("GetClusterForUpdate", mock.Anything, cluster.ID).Return(cluster, nil).Maybe()
+	mockTx.On("GetNodeForUpdate", mock.Anything, target.ID).Return(target, nil).Maybe()
+	expectControlPlaneCensus(mockTx, []db.Node{target})
+
+	err := nodes.DeleteWithTx(ctx, mockTx, target.ID)
+	require.ErrorIs(t, err, nodes.ErrDeleteAlreadyRequested)
+	require.NotErrorIs(t, err, nodes.ErrLastJoinedControlPlaneNode)
+	mockTx.AssertNotCalled(t, "UpdateNode", mock.Anything, mock.Anything)
+}
+
 // TestStartRequestedTeardown covers the promotion step: the recorded request is
 // rebuilt into the workflow input and the node flips to Deleting.
 func TestStartRequestedTeardown(t *testing.T) {

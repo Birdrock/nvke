@@ -90,10 +90,18 @@ func guardLiveNodeDelete(ctx context.Context, tx db.Tx, nodeID uuid.UUID, allowW
 		if !allowWithoutVIP && strings.TrimSpace(cluster.ControlPlaneVIP) == "" {
 			return db.Node{}, ErrControlPlaneVIPRequired
 		}
-		if err := ensureSurvivingJoinedControlPlane(ctx, tx, dbNode.ClusterID, liveControlPlaneDeleteExclusion{
-			ExcludeNodeID: &dbNode.ID,
-		}); err != nil {
-			return db.Node{}, err
+		// A node whose delete was already accepted passed this check when it was
+		// accepted, and the survivor count skips accepted deletes, so it no longer
+		// counts the node as a survivor either. Re-running the check on a retry
+		// would refuse it as the last control-plane node; leave it to
+		// recordControlPlaneDeleteRequest, which reports the request as already
+		// accepted.
+		if !IsDeleteRequested(dbNode) {
+			if err := ensureSurvivingJoinedControlPlane(ctx, tx, dbNode.ClusterID, liveControlPlaneDeleteExclusion{
+				ExcludeNodeID: &dbNode.ID,
+			}); err != nil {
+				return db.Node{}, err
+			}
 		}
 	}
 
