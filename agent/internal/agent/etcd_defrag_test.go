@@ -21,6 +21,8 @@ import (
 	"github.com/stretchr/testify/require"
 	etcdserverpb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	pb "github.com/dsx-ai-factory/nvke/agent/pkg/agent/proto"
 	nvkeutils "github.com/dsx-ai-factory/nvke/agent/pkg/utils"
@@ -1271,6 +1273,43 @@ func TestStartEtcdDefragClearsARecordLeftRunningByAnAgentRestart(t *testing.T) {
 				op, getErr := s.getNodeAgentOperation(nodeAgentOperationSpec{ID: tt.retryID, Type: operationTypeEtcdDefrag})
 				return getErr == nil && nodeAgentOperationTerminal(op.Phase)
 			}, 10*time.Second, time.Millisecond, "the retry must actually run")
+		})
+	}
+}
+
+// A Start request that cannot be accepted must leave the persisted operations
+// alone. Clearing a record left RUNNING by an agent restart is a recovery step for
+// a request that will go on to start; doing it before the operation ID is
+// validated meant a request with no ID deleted the record and then failed, so a
+// later GetEtcdDefragStatus for that record answered NotFound.
+func TestStartEtcdDefragRejectsAnInvalidOperationIDWithoutClearingState(t *testing.T) {
+	const mib = int64(1024 * 1024)
+	for _, operationID := range []string{"", " ", "\t\n"} {
+		t.Run(fmt.Sprintf("operation ID %q", operationID), func(t *testing.T) {
+			client := &fakeEtcdMemberClient{
+				members:  testEtcdMembersThree(),
+				localID:  2,
+				leaderID: 1,
+				statusFn: etcdSizingStatus(500*mib, 100*mib, 120*mib, 3),
+			}
+			s, _ := etcdRestartTestServer(t, client)
+			persister := &MockPersister{}
+			s.Persister = persister
+			interrupted := NodeAgentOperation{
+				ID:    "prior-defrag",
+				Type:  operationTypeEtcdDefrag,
+				Phase: NodeAgentOperationPhaseRunning,
+				Step:  stepEtcdDefragWaitingRestart,
+			}
+			s.NodeStatus.NodeAgentOperations = map[string]NodeAgentOperation{interrupted.ID: interrupted}
+
+			_, err := s.StartEtcdDefrag(context.Background(), &pb.StartEtcdDefragRequest{OperationId: operationID})
+			require.Error(t, err)
+			assert.Equal(t, codes.InvalidArgument, status.Code(err))
+
+			assert.Equal(t, map[string]NodeAgentOperation{interrupted.ID: interrupted}, s.NodeStatus.NodeAgentOperations,
+				"a rejected request must not change the recorded operations")
+			assert.False(t, persister.WasCalled(), "a rejected request must not write the state file")
 		})
 	}
 }
