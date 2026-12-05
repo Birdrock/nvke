@@ -69,12 +69,20 @@ func (s *NodeAgentServer) StartEtcdDefrag(
 		return nil, status.Error(codes.FailedPrecondition, "status persister is not configured")
 	}
 
+	// Checked before resetInterruptedEtcdDefrag, which deletes and persists
+	// records: a request that startNodeAgentOperation would reject for its
+	// operation ID must not have already cleared another operation's state.
+	operationID := strings.TrimSpace(req.GetOperationId())
+	if operationID == "" {
+		return nil, status.Error(codes.InvalidArgument, "operation_id is required")
+	}
+
 	if err := s.resetInterruptedEtcdDefrag(); err != nil {
 		return nil, err
 	}
 
 	op, err := s.startNodeAgentOperation(nodeAgentOperationSpec{
-		ID:   strings.TrimSpace(req.GetOperationId()),
+		ID:   operationID,
 		Type: operationTypeEtcdDefrag,
 	}, func(runCtx context.Context, progress nodeAgentOperationProgress) error {
 		return s.runEtcdDefrag(runCtx, progress)
