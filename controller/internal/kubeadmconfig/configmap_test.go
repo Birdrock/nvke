@@ -12,6 +12,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	kubeadmv1beta3 "github.com/dsx-ai-factory/nvke/controller/internal/kubeadmconfig/thirdparty/kubeadmtypes/v1beta3"
+	kubeadmv1beta4 "github.com/dsx-ai-factory/nvke/controller/internal/kubeadmconfig/thirdparty/kubeadmtypes/v1beta4"
 )
 
 // realisticV1beta3ClusterConfig is a production-shaped kubeadm ClusterConfiguration
@@ -392,6 +393,126 @@ apiServer:
 	args, ok := apiServerField(t, merged, "extraArgs").(map[string]any)
 	require.True(t, ok, "v1beta3 extraArgs must remain a map")
 	assert.Len(t, args, 1, "stale arg must be replaced in place, not duplicated")
+}
+
+// A managed flag that already appears more than once is reconciled to a single
+// entry carrying the desired value, and the removal of the stale duplicates is
+// reported as a change so the caller writes the ConfigMap.
+func TestUpsertArgV1beta4_CollapsesDuplicates(t *testing.T) {
+	desired := kubeadmv1beta4.Arg{Name: "authentication-config", Value: "/etc/kubernetes/oidc/auth-config.yaml"}
+	other := kubeadmv1beta4.Arg{Name: "profiling", Value: "false"}
+
+	tests := []struct {
+		name        string
+		args        []kubeadmv1beta4.Arg
+		want        []kubeadmv1beta4.Arg
+		wantChanged bool
+	}{
+		{
+			name:        "absent is appended",
+			args:        []kubeadmv1beta4.Arg{other},
+			want:        []kubeadmv1beta4.Arg{other, desired},
+			wantChanged: true,
+		},
+		{
+			name:        "single matching entry is unchanged",
+			args:        []kubeadmv1beta4.Arg{other, desired},
+			want:        []kubeadmv1beta4.Arg{other, desired},
+			wantChanged: false,
+		},
+		{
+			name:        "single stale entry is replaced in place",
+			args:        []kubeadmv1beta4.Arg{{Name: desired.Name, Value: "/old.yaml"}, other},
+			want:        []kubeadmv1beta4.Arg{desired, other},
+			wantChanged: true,
+		},
+		{
+			name:        "trailing duplicate is removed when the first entry already matches",
+			args:        []kubeadmv1beta4.Arg{desired, {Name: desired.Name, Value: "/stale/second.yaml"}},
+			want:        []kubeadmv1beta4.Arg{desired},
+			wantChanged: true,
+		},
+		{
+			name:        "duplicates are removed and the first position gets the desired value",
+			args:        []kubeadmv1beta4.Arg{{Name: desired.Name, Value: "/a.yaml"}, other, {Name: desired.Name, Value: "/b.yaml"}},
+			want:        []kubeadmv1beta4.Arg{desired, other},
+			wantChanged: true,
+		},
+		{
+			name:        "entries with other names are never touched",
+			args:        []kubeadmv1beta4.Arg{other, other, desired},
+			want:        []kubeadmv1beta4.Arg{other, other, desired},
+			wantChanged: false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, changed := upsertArgV1beta4(tc.args, desired.Name, desired.Value)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.wantChanged, changed)
+		})
+	}
+}
+
+func TestUpsertVolume_CollapsesDuplicates(t *testing.T) {
+	desired3 := authenticationConfigVolume()
+	stale3 := desired3
+	stale3.HostPath = "/stale"
+	other3 := kubeadmv1beta3.HostPathMount{Name: "audit-logs", HostPath: "/var/log/kubernetes", MountPath: "/var/log/kubernetes"}
+
+	t.Run("v1beta3 trailing duplicate is removed", func(t *testing.T) {
+		got, changed := upsertVolumeV1beta3([]kubeadmv1beta3.HostPathMount{desired3, stale3, other3}, desired3)
+		assert.Equal(t, []kubeadmv1beta3.HostPathMount{desired3, other3}, got)
+		assert.True(t, changed)
+	})
+	t.Run("v1beta3 single matching entry is unchanged", func(t *testing.T) {
+		got, changed := upsertVolumeV1beta3([]kubeadmv1beta3.HostPathMount{other3, desired3}, desired3)
+		assert.Equal(t, []kubeadmv1beta3.HostPathMount{other3, desired3}, got)
+		assert.False(t, changed)
+	})
+
+	desired4 := authenticationConfigVolumeV1beta4()
+	stale4 := desired4
+	stale4.HostPath = "/stale"
+	other4 := kubeadmv1beta4.HostPathMount{Name: "audit-logs", HostPath: "/var/log/kubernetes", MountPath: "/var/log/kubernetes"}
+
+	t.Run("v1beta4 trailing duplicate is removed", func(t *testing.T) {
+		got, changed := upsertVolumeV1beta4([]kubeadmv1beta4.HostPathMount{desired4, stale4, other4}, desired4)
+		assert.Equal(t, []kubeadmv1beta4.HostPathMount{desired4, other4}, got)
+		assert.True(t, changed)
+	})
+	t.Run("v1beta4 single matching entry is unchanged", func(t *testing.T) {
+		got, changed := upsertVolumeV1beta4([]kubeadmv1beta4.HostPathMount{other4, desired4}, desired4)
+		assert.Equal(t, []kubeadmv1beta4.HostPathMount{other4, desired4}, got)
+		assert.False(t, changed)
+	})
+}
+
+// The reproduction from the bug report: a v1beta4 ClusterConfiguration that
+// already carries two authentication-config entries ends the merge with one.
+func TestMergeOIDCIntoClusterConfiguration_CollapsesDuplicateArgs(t *testing.T) {
+	input := `apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+kubernetesVersion: v1.34.0
+apiServer:
+  extraArgs:
+  - name: authentication-config
+    value: ` + OIDCAuthConfigPath + `
+  - name: authentication-config
+    value: /stale/second.yaml
+`
+	first, changed, err := MergeOIDCIntoClusterConfiguration([]byte(input))
+	require.NoError(t, err)
+	assert.True(t, changed)
+
+	args := apiServerField(t, first, "extraArgs").([]any)
+	require.Len(t, args, 1, "the stale duplicate must be removed")
+	assert.Equal(t, OIDCAuthConfigPath, args[0].(map[string]any)["value"])
+
+	second, secondChanged, err := MergeOIDCIntoClusterConfiguration(first)
+	require.NoError(t, err)
+	assert.False(t, secondChanged, "the merged output is stable")
+	assert.Equal(t, string(first), string(second))
 }
 
 func TestOIDCVolume_V1beta3AndV1beta4Converge(t *testing.T) {
