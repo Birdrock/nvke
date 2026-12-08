@@ -214,11 +214,17 @@ func (s *NodeAgentServer) interruptedStaticPodParkingOperations() []string {
 func (s *NodeAgentServer) failInterruptedStaticPodParkingOperations(ctx context.Context, ids []string) error {
 	s.mu.Lock()
 	s.ensureNodeAgentOperationStateLocked()
+	// What each record looked like before it was settled, so a failed persist
+	// can put it back. A record left terminal in memory but not on disk would
+	// never be picked up again, and state.json would keep calling the operation
+	// running.
+	prior := make(map[string]NodeAgentOperation, len(ids))
 	for _, id := range ids {
 		op, ok := s.NodeStatus.NodeAgentOperations[id]
 		if !ok {
 			continue
 		}
+		prior[id] = op
 		op.Phase = NodeAgentOperationPhaseFailed
 		// Deliberately does not claim the restore succeeded. Whether it did is
 		// in the agent log; this record only says the attempt died.
@@ -234,6 +240,15 @@ func (s *NodeAgentServer) failInterruptedStaticPodParkingOperations(ctx context.
 		return nil
 	}
 	if err := s.Persister.Persist(&statusCopy); err != nil {
+		s.mu.Lock()
+		for id, op := range prior {
+			// Only a record still in the state this function wrote: anything
+			// else changed it since and is not ours to undo.
+			if cur, ok := s.NodeStatus.NodeAgentOperations[id]; ok && cur.Phase == NodeAgentOperationPhaseFailed {
+				s.NodeStatus.NodeAgentOperations[id] = op
+			}
+		}
+		s.mu.Unlock()
 		return fmt.Errorf("persist interrupted operation records: %w", err)
 	}
 	return nil

@@ -208,6 +208,33 @@ func TestReconcileInterruptedStaticPodParksSurvivesACrashBetweenSettlingAndResto
 		"kube-vip must still be restored after a crash mid-recovery")
 }
 
+// A record is only settled once the settlement is durable. If Persist fails,
+// the in-memory record has to stay interrupted, so that the next attempt
+// settles it again and writes it. Settling in memory first and persisting after
+// leaves a terminal record that no later pass will pick up, and state.json keeps
+// reporting the operation as running.
+func TestReconcileInterruptedStaticPodParksRetriesSettlingAfterAFailedPersist(t *testing.T) {
+	s, _ := etcdRestartTestServer(t, &fakeEtcdMemberClient{members: testEtcdMembersThree(), localID: 2, leaderID: 1})
+	persister := &MockPersister{Errored: true}
+	s.Persister = persister
+	s.NodeStatus.NodeAgentOperations = runningEtcdDefragRecord()
+	require.NoError(t, os.RemoveAll(filepath.Join(s.RootPath, defaultStaticPodBackupDir)))
+
+	require.Error(t, s.ReconcileInterruptedStaticPodParks(context.Background()),
+		"the failed persist must be reported")
+	assert.Equal(t, NodeAgentOperationPhaseRunning, s.NodeStatus.NodeAgentOperations["defrag-1"].Phase,
+		"a record that could not be persisted must not be left settled in memory")
+
+	persister.mu.Lock()
+	persister.Errored = false
+	persister.Called = false
+	persister.mu.Unlock()
+
+	require.NoError(t, s.ReconcileInterruptedStaticPodParks(context.Background()))
+	assert.True(t, persister.WasCalled(), "the retry must persist the settled record")
+	assert.Equal(t, NodeAgentOperationPhaseFailed, s.NodeStatus.NodeAgentOperations["defrag-1"].Phase)
+}
+
 // An operation with a live worker is still running, not interrupted, and
 // marking it failed would report a defragmentation still in progress as over.
 // The reconciler only ever runs before the agent serves, so this cannot happen
