@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
+	"slices"
 	"syscall"
 
 	"google.golang.org/grpc/codes"
@@ -401,17 +403,47 @@ func (s *NodeAgentServer) commitFileStaging(staging fileStaging) error {
 	return s.writeFilesToDisk(staging.toWrite)
 }
 
-// rollbackFileStaging undoes commitFileStaging best-effort: newly-created files
-// are removed and overwritten files are restored to their captured prior state
-// (content, mode, ownership).
-func (s *NodeAgentServer) rollbackFileStaging(staging fileStaging) {
+// rollbackFileStaging undoes commitFileStaging: newly-created files are removed
+// and overwritten files are restored to their captured prior state (content,
+// mode, ownership). It tries every file and returns an error that names each
+// overwritten file that is not back in its prior state.
+//
+// A write-back can fail on a file that the staging never changed, for example
+// when the fault that failed the staging also fails the write-back. Such a file
+// still holds its prior state and is not an error. Removing a newly-created
+// file stays best-effort: a failure there is logged and is not part of the
+// returned error.
+func (s *NodeAgentServer) rollbackFileStaging(staging fileStaging) error {
 	removeFilesBestEffort(staging.newlyCreated)
-	for path, prior := range staging.overwritten {
+	var errs []error
+	for _, path := range slices.Sorted(maps.Keys(staging.overwritten)) {
+		prior := staging.overwritten[path]
 		spec := fileSpec{path: path, content: prior.content, mode: prior.mode, uid: prior.uid, gid: prior.gid}
-		if err := atomicWriteFileWithOwnership(spec, s.kubeadmFileOps); err != nil {
-			slog.Warn("PatchAPIServerManifest: failed to restore overwritten file during rollback (best-effort)", "path", path, "err", err)
+		err := atomicWriteFileWithOwnership(spec, s.kubeadmFileOps)
+		if err == nil {
+			continue
 		}
+		if holdsPriorState(path, prior) {
+			slog.Warn("PatchAPIServerManifest: failed to rewrite a file during rollback, but it still holds its prior state", "path", path, "err", err)
+			continue
+		}
+		errs = append(errs, fmt.Errorf("restoring %s: %w", path, err))
 	}
+	return errors.Join(errs...)
+}
+
+// holdsPriorState reports whether the file at path has the content, mode, and
+// ownership recorded in prior.
+func holdsPriorState(path string, prior priorFile) bool {
+	content, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(content, prior.content) {
+		return false
+	}
+	current, err := capturePriorFile(path, content)
+	if err != nil {
+		return false
+	}
+	return current.mode == prior.mode && current.uid == prior.uid && current.gid == prior.gid
 }
 
 // capturePriorFile records an existing file's content, mode, and ownership so a
@@ -449,11 +481,18 @@ func (s *NodeAgentServer) snapshotAPIServerManifest(manifestPath string, manifes
 // rewritten) it atomic-writes the in-memory pre-call manifest bytes back and
 // gives the apiserver a mutation-aware readiness wait, since a pod swap is
 // expected; otherwise only files changed, so a bare readiness wait after the
-// apiserver's file auto-reload is correct. It always rolls the staged files
+// apiserver's file auto-reload is correct. It then rolls the staged files
 // back to their prior state. Returns (true, nil) only when the rollback
 // succeeded AND the apiserver returned to Ready — rewriting the original bytes
 // is not by itself proof of recovery, so the wait is load-bearing. Returns
 // (false, err) otherwise, which the caller reports as FAILED_NOT_RESTORED.
+//
+// An overwritten file that is not back in its prior state after the rollback
+// makes the recovery unconfirmed: /readyz can answer 200 while the staged
+// content is still on disk. The authentication-config wait is then skipped,
+// and the readiness wait runs only when the manifest was written back, because
+// the apiserver pod is then being swapped. A newly-created file that cannot be
+// removed does not make the recovery unconfirmed.
 //
 // A files-only change that staged the authentication config of the apiserver
 // needs one more proof. If the apiserver had loaded the staged content, the
@@ -483,7 +522,20 @@ func (s *NodeAgentServer) restoreNode(
 		waitReady = func() error { return s.waitForAPIServerReadyAfterMutation(ctx, preMutationUID) }
 	}
 
-	s.rollbackFileStaging(staging)
+	if err := s.rollbackFileStaging(staging); err != nil {
+		slog.Error("restoreNode: staged files are not back in their prior state; reporting unconfirmed recovery", "err", err)
+		err = fmt.Errorf("staged files not restored to their prior state: %w", err)
+		if restoreManifest {
+			// The manifest was written back, so the apiserver pod is being
+			// swapped. Wait for it as every other path does; the recovery stays
+			// unconfirmed whatever the wait returns.
+			if readyErr := waitReady(); readyErr != nil {
+				slog.Error("restoreNode: apiserver did not return to Ready after rollback", "manifest", manifestPath, "err", readyErr)
+				err = fmt.Errorf("%w; apiserver did not return to Ready: %w", err, readyErr)
+			}
+		}
+		return false, err
+	}
 
 	if err := s.waitForAuthenticationConfigRestore(ctx, staging.authnReload); err != nil {
 		slog.Error("restoreNode: apiserver did not return to its previous authentication config after rollback; reporting unconfirmed recovery", "err", err)

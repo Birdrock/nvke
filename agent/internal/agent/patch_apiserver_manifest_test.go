@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -669,6 +670,170 @@ func TestPatchAPIServerManifest_FilesOnlyFailureRollsBackAndRestores(t *testing.
 	manifestAfter, err := os.ReadFile(manifestPath)
 	require.NoError(t, err)
 	assert.Equal(t, manifestBefore, manifestAfter, "a files-only change never touches the manifest")
+}
+
+func TestPatchAPIServerManifest_FailedFileRestoreIsNotRestored(t *testing.T) {
+	// A rollback that cannot write an overwritten file back leaves the staged
+	// content on disk. /readyz answering 200 does not show that, so the outcome
+	// must be FAILED_NOT_RESTORED. Each case lets the ownership changes of the
+	// staging succeed in the file directory and fails every later one there,
+	// the write-backs of the rollback included.
+	const (
+		file1 = "/etc/kubernetes/oidc/file1.yaml"
+		file2 = "/etc/kubernetes/oidc/file2.yaml"
+	)
+	bothFiles := []*pb.File{
+		{Path: file1, Content: []byte("b"), Mode: 0o600, Owner: "root:root"},
+		{Path: file2, Content: []byte("second"), Mode: 0o600, Owner: "root:root"},
+	}
+	tests := []struct {
+		name   string
+		readyz http.Handler
+		req    *pb.PatchAPIServerManifestRequest
+		// file2Exists seeds file2.yaml, so the call overwrites it and does not create it.
+		file2Exists bool
+		// stagedFiles is how many ownership changes succeed in the file directory.
+		stagedFiles    int32
+		wantFailure    string
+		wantUnrestored []string
+		wantAbsent     string
+		// wantReadyWait is whether /readyz is asked again after the first failed ownership change.
+		wantReadyWait bool
+	}{
+		{
+			name:           "files-only change whose second file fails to stage",
+			readyz:         okReadyzHandler(http.StatusOK),
+			req:            &pb.PatchAPIServerManifestRequest{Files: bothFiles},
+			stagedFiles:    1,
+			wantFailure:    "stage files",
+			wantUnrestored: []string{file1},
+			wantAbsent:     file2,
+		},
+		{
+			name:           "files-only change that fails readiness names both files",
+			readyz:         okReadyzHandler(http.StatusServiceUnavailable),
+			req:            &pb.PatchAPIServerManifestRequest{Files: bothFiles},
+			file2Exists:    true,
+			stagedFiles:    2,
+			wantFailure:    "apiserver readiness wait failed after files-only change",
+			wantUnrestored: []string{file1, file2},
+		},
+		{
+			name: "manifest change whose apiserver does not become ready",
+			readyz: newReadinessSequence(
+				http.StatusServiceUnavailable, // forward probe 1
+				http.StatusServiceUnavailable, // forward probe 2
+				http.StatusServiceUnavailable, // forward probe 3 -> forward fails
+				http.StatusOK,                 // the wait for the pod swap after the manifest is written back
+			).handler(),
+			req: &pb.PatchAPIServerManifestRequest{
+				FlagOps: []*pb.FlagOp{{Op: &pb.FlagOp_Set{Set: &pb.SetFlag{Name: "authentication-config", Value: file1}}}},
+				Files:   []*pb.File{{Path: file1, Content: []byte("b"), Mode: 0o600, Owner: "root:root"}},
+			},
+			stagedFiles:    1,
+			wantFailure:    "apiserver readiness wait failed",
+			wantUnrestored: []string{file1},
+			wantReadyWait:  true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var chownsInFileDir, readyzAfterFailure atomic.Int32
+			var chownFailed atomic.Bool
+			srv := newPatchTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if chownFailed.Load() && r.URL.Path == "/readyz" {
+					readyzAfterFailure.Add(1)
+				}
+				tc.readyz.ServeHTTP(w, r)
+			}))
+			seedPatchManifest(t, srv, baselinePatchManifest)
+			srv.apiServerReadyMaxAttempts = 2
+			srv.apiServerReadyPollInterval = 5 * time.Millisecond
+
+			file1Path := filepath.Join(srv.RootPath, file1)
+			require.NoError(t, os.MkdirAll(filepath.Dir(file1Path), 0o755))
+			require.NoError(t, os.WriteFile(file1Path, []byte("a"), 0o600))
+			if tc.file2Exists {
+				require.NoError(t, os.WriteFile(filepath.Join(srv.RootPath, file2), []byte("a"), 0o600))
+			}
+
+			srv.kubeadmFileOps.chown = func(path string, _, _ int) error {
+				if filepath.Dir(path) != filepath.Dir(file1Path) {
+					return nil
+				}
+				if chownsInFileDir.Add(1) > tc.stagedFiles {
+					chownFailed.Store(true)
+					return errors.New("operation not permitted")
+				}
+				return nil
+			}
+
+			manifestPath := filepath.Join(srv.RootPath, kubeAPIServerManifestPath)
+			manifestBefore, err := os.ReadFile(manifestPath)
+			require.NoError(t, err)
+
+			resp, err := srv.PatchAPIServerManifest(context.Background(), tc.req)
+			require.NoError(t, err)
+			assert.Equal(t, pb.PatchAPIServerManifestResponse_OUTCOME_FAILED_NOT_RESTORED, resp.GetOutcome())
+			assert.Contains(t, resp.GetErrorMessage(), tc.wantFailure)
+			assert.Contains(t, resp.GetErrorMessage(), "node not confirmed restored")
+			for _, path := range tc.wantUnrestored {
+				assert.Contains(t, resp.GetErrorMessage(), "restoring "+filepath.Join(srv.RootPath, path))
+			}
+
+			onDisk, err := os.ReadFile(file1Path)
+			require.NoError(t, err)
+			assert.Equal(t, "b", string(onDisk), "the failed restore leaves the staged content, which is why the node is not restored")
+			if tc.wantAbsent != "" {
+				assert.NoFileExists(t, filepath.Join(srv.RootPath, tc.wantAbsent))
+			}
+
+			manifestAfter, err := os.ReadFile(manifestPath)
+			require.NoError(t, err)
+			assert.Equal(t, manifestBefore, manifestAfter, "the manifest holds its pre-call bytes")
+
+			if tc.wantReadyWait {
+				assert.Positive(t, readyzAfterFailure.Load(), "a manifest that was written back is followed by a wait for the pod swap")
+			} else {
+				assert.Zero(t, readyzAfterFailure.Load(), "a files-only rollback that fails does not wait for readiness")
+			}
+		})
+	}
+}
+
+func TestPatchAPIServerManifest_FailedRewriteOfUnchangedFileIsRestored(t *testing.T) {
+	// The fault that fails the staging can also fail the write-back of the
+	// rollback. The staging never replaced the file, so it still holds its prior
+	// state and the node is restored: FAILED_RESTORED.
+	srv := newPatchTestServer(t, okReadyzHandler(http.StatusOK))
+	seedPatchManifest(t, srv, baselinePatchManifest)
+	srv.apiServerReadyMaxAttempts = 2
+	srv.apiServerReadyPollInterval = 5 * time.Millisecond
+
+	const file = "/etc/kubernetes/oidc/file1.yaml"
+	filePath := filepath.Join(srv.RootPath, file)
+	require.NoError(t, os.MkdirAll(filepath.Dir(filePath), 0o755))
+	require.NoError(t, os.WriteFile(filePath, []byte("a"), 0o600))
+
+	srv.kubeadmFileOps.chown = func(path string, _, _ int) error {
+		if filepath.Dir(path) == filepath.Dir(filePath) {
+			return errors.New("operation not permitted")
+		}
+		return nil
+	}
+
+	req := &pb.PatchAPIServerManifestRequest{
+		Files: []*pb.File{{Path: file, Content: []byte("b"), Mode: 0o600, Owner: "root:root"}},
+	}
+	resp, err := srv.PatchAPIServerManifest(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, pb.PatchAPIServerManifestResponse_OUTCOME_FAILED_RESTORED, resp.GetOutcome())
+	assert.Contains(t, resp.GetErrorMessage(), "stage files")
+
+	onDisk, err := os.ReadFile(filePath)
+	require.NoError(t, err)
+	assert.Equal(t, "a", string(onDisk), "the staging never replaced the file")
 }
 
 func TestPatchAPIServerManifest_FilesOnlyAuthenticationConfigReload(t *testing.T) {
